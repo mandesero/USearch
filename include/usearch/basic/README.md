@@ -110,6 +110,14 @@ The leading template parameter of `insert` and `search` is the caller's synchron
 A violated certification answers `contended_k` instead of returning a silently wrong result.
 `save`, `load`, `clear` and `health` never run concurrently with inserts, while `reserve` runs at any time.
 
+## Transactional RAM Index
+
+`basic::transactional_ram_index` takes a caller-owned allocator that returns null on allocation failure. It uses the basic RAM traversal and batched metric contract with allocator-aware payloads, so a stored value can retain a borrowed vector. The caller controls slot reuse and maps its own keys to slots.
+
+Take a `snapshot()` before `insert` or `replace` to keep a savepoint. A successful write publishes its payload and links together. A cancelled or failed write leaves the published graph and input value intact. `restore(savepoint)` rewinds the index without allocating. A later snapshot can retain a version even after the writer restores an earlier savepoint.
+
+Create, copy and release snapshots on the writer's owner thread. Each reader borrows a const snapshot and supplies a private metric and traversal context. A reader's predicate filters results while all nodes remain available to route an approximate walk. Both `search` and `scan` can poll a cancellation callback and clear the result buffer on cancellation. The allocator and borrowed payloads must remain valid for any retained snapshot.
+
 ## Serialization
 
 Payloads are arbitrary objects, so `save` and `load` take a codec that encodes each value into its own slice and back:
