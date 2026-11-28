@@ -116,6 +116,11 @@ A violated certification answers `contended_k` instead of returning a silently w
 
 Take a `snapshot()` before `insert` or `replace` to keep a savepoint. A successful write publishes its payload and links together. A cancelled or failed write leaves the published graph and input value intact. `restore(savepoint)` rewinds the index without allocating. A later snapshot can retain a version even after the writer restores an earlier savepoint.
 
+For append-only bulk construction, workers can call `plan_append()` on disjoint positions against the same pinned snapshot.
+Each position also considers earlier entries in the batch.
+The writer uses `append_batch()` to stage the rows and their combined reverse links before publishing once.
+If the base is stale, allocation fails or cancellation is observed, every input value and the published root are preserved.
+
 Create, copy and release snapshots on the writer's owner thread. Each reader borrows a const snapshot and supplies a private metric and traversal context. A reader's predicate filters results while all nodes remain available to route an approximate walk. Both `search` and `scan` can poll a cancellation callback and clear the result buffer on cancellation. The allocator and borrowed payloads must remain valid for any retained snapshot.
 
 ## Serialization

@@ -426,6 +426,173 @@ void check_cancellation() {
            "Scratch allocation failure changed the graph");
 }
 
+void check_append_batch() {
+    memory_owner_t graph_owner, writer_scratch;
+    std::array<float, 40> coordinates {};
+    std::array<float, 8> appended {4.5f, 6.5f, 8.5f, 10.5f, 12.5f, 14.5f, 16.5f, 18.5f};
+    graph_t graph {allocator_t {graph_owner}, {4, 48}};
+    graph_t::traversal_context_t scratch {42, allocator_t {writer_scratch}};
+    metric_t metric;
+    fill(graph, coordinates, metric, scratch);
+    auto const before = graph.snapshot();
+    auto const original = capture(before);
+
+    std::array<borrowed_value_t, appended.size()> values;
+    std::array<graph_t::append_t, appended.size()> batch;
+    std::array<std::array<graph_t::node_id_t, 4>, appended.size()> neighbors;
+    for (std::size_t i = 0; i != batch.size(); ++i) {
+        values[i] = borrowed_value_t {appended[i]};
+        batch[i] = {200 + i, &values[i], {}};
+    }
+    auto plan = [&](std::size_t start) {
+        memory_owner_t scratch_owner;
+        graph_t::traversal_context_t context {42, allocator_t {scratch_owner}};
+        metric_t local_metric;
+        for (std::size_t i = start; i < batch.size(); i += 2) {
+            auto const [count, status] = graph_t::plan_append(
+                before, values[i], std::span(batch).first(i), neighbors[i], local_metric, context);
+            expect(status == status_t::success_k && count != 0, "Concurrent planning failed");
+            batch[i].neighbors = std::span(neighbors[i]).first(count);
+        }
+    };
+    {
+        std::jthread left {plan, 0}, right {plan, 1};
+    }
+
+    float replacement = 55;
+    borrowed_value_t different {replacement};
+    expect(graph.replace(0, 555, std::move(different), metric, scratch) == status_t::success_k,
+           "Could not simulate a write between planning and publication");
+    expect(graph.append_batch(before, batch, metric, scratch) == status_t::contended_k,
+           "A stale planner overwrote a concurrent write");
+    expect(graph.restore(before) == status_t::success_k, "Could not restore the base");
+    auto verify_failure = [&] {
+        expect(capture(graph.snapshot()) == original, "Failed batch changed the graph");
+        for (std::size_t i = 0; i != batch.size(); ++i)
+            expect(values[i].coordinate == &appended[i], "Failed batch consumed a payload");
+    };
+    verify_failure();
+
+    auto const bytes = graph_owner.bytes;
+    bool succeeded = false;
+    for (std::size_t nth = 1; nth != 512; ++nth) {
+        graph_owner.refuse_at = graph_owner.allocations + nth;
+        auto const status = graph.append_batch(before, batch, metric, scratch);
+        graph_owner.refuse_at = 0;
+        if (status == status_t::success_k) {
+            succeeded = true;
+            break;
+        }
+        expect(status == status_t::bad_alloc_k && graph_owner.bytes == bytes, "Allocation failure leaked staged rows");
+        verify_failure();
+    }
+    expect(succeeded, "Allocation sweep did not reach a successful append");
+    auto const after = graph.snapshot();
+    expect(after.size() == 48 && capture(before) == original, "Batch changed a pinned snapshot");
+    auto const calls = graph_owner.allocations;
+    expect(graph.restore(before) == status_t::success_k && graph_owner.allocations == calls &&
+               after.size() == 48 && graph.size() == 40,
+           "Restoring the pre-batch snapshot allocated or changed a later snapshot");
+
+    for (std::size_t i = 0; i != batch.size(); ++i) values[i] = borrowed_value_t {appended[i]};
+    struct late_stop_t {
+        memory_owner_t const& owner;
+        std::size_t threshold;
+    } stop {graph_owner, graph_owner.allocations + 12};
+    auto const cancel = +[](void* arg) noexcept {
+        auto const& stop = *static_cast<late_stop_t const*>(arg);
+        return stop.owner.allocations >= stop.threshold ? continuation_t::cancel_k : continuation_t::continue_k;
+    };
+    expect(graph.append_batch(before, batch, metric, scratch, {0, {cancel, &stop}}) == status_t::cancelled_k &&
+               graph_owner.allocations >= stop.threshold,
+           "Batch did not stop after staging graph changes");
+    verify_failure();
+
+    auto const count_work = +[](void* arg) noexcept {
+        ++*static_cast<std::size_t*>(arg);
+        return continuation_t::continue_k;
+    };
+    std::size_t serial_work = 0, writer_work = 0;
+    expect(graph.append_batch(before, batch, metric, scratch, {0, {count_work, &serial_work}}) == status_t::success_k,
+           "Serial reference failed");
+    expect(graph.restore(before) == status_t::success_k, "Could not restore the batch base");
+    for (std::size_t i = 0; i != batch.size(); ++i) values[i] = borrowed_value_t {appended[i]};
+
+    auto refusing = [&](std::size_t, auto const& plan_group) {
+        memory_owner_t exhausted {0, 1};
+        graph_t::traversal_context_t local {0, allocator_t {exhausted}};
+        return plan_group(0, metric, local, {});
+    };
+    expect(graph.append_batch(before, batch, metric, scratch, {}, refusing) == status_t::bad_alloc_k,
+           "Worker allocation failure escaped");
+    verify_failure();
+
+    auto writer_changed = [&](std::size_t count, auto const& plan_group) {
+        for (std::size_t i = 0; i != count; ++i)
+            if (auto const status = plan_group(i, metric, scratch, {}); failed(status)) return status;
+        borrowed_value_t changed {replacement};
+        return graph.replace(0, 555, std::move(changed), metric, scratch);
+    };
+    expect(graph.append_batch(before, batch, metric, scratch, {}, writer_changed) == status_t::contended_k,
+           "Reverse planner published a stale root");
+    expect(*graph.snapshot().at(0).value.key == 555, "Reverse planner lost a concurrent update");
+    expect(graph.restore(before) == status_t::success_k, "Could not restore after contention");
+    verify_failure();
+
+    std::array<std::size_t, 2> work {};
+    auto execute = [&](std::size_t size, auto const& plan_group) {
+        std::array<status_t, 2> status {status_t::success_k, status_t::success_k};
+        auto lane = [&](std::size_t id) {
+            memory_owner_t owner;
+            graph_t::traversal_context_t local {0, allocator_t {owner}};
+            metric_t lane_metric;
+            for (std::size_t i = id; i < size; i += 2) {
+                status[id] = plan_group(i, lane_metric, local, {count_work, &work[id]});
+                if (failed(status[id])) break;
+            }
+        };
+        {
+            std::jthread left {lane, 0}, right {lane, 1};
+        }
+        return failed(status[0]) ? status[0] : status[1];
+    };
+    // Refuse each allocation of the writer's reverse-group and result buffers in turn.
+    auto stop_at_dispatch = [](std::size_t, auto const&) { return status_t::cancelled_k; };
+    bool reached_dispatch = false;
+    for (std::size_t nth = 1; nth != 512; ++nth) {
+        writer_scratch.refuse_at = writer_scratch.allocations + nth;
+        auto status = graph.append_batch(before, batch, metric, scratch, {}, stop_at_dispatch);
+        writer_scratch.refuse_at = 0;
+        verify_failure();
+        if (status == status_t::cancelled_k) {
+            reached_dispatch = true;
+            break;
+        }
+        expect(status == status_t::bad_alloc_k, "Reverse buffer exhaustion did not abort");
+    }
+    expect(reached_dispatch, "Reverse buffer allocation sweep did not reach dispatch");
+
+    bool joined = false;
+    auto stopped_after_join = +[](void* context) noexcept {
+        return *static_cast<bool*>(context) ? continuation_t::cancel_k : continuation_t::continue_k;
+    };
+    auto stop_after_groups = [&](std::size_t count, auto const& plan_group) {
+        auto status = execute(count, plan_group);
+        joined = true;
+        return status;
+    };
+    expect(graph.append_batch(before, batch, metric, scratch, {0, {stopped_after_join, &joined}},
+                              stop_after_groups) == status_t::cancelled_k,
+           "The writer published after cancellation at the join");
+    verify_failure();
+    work = {};
+    expect(graph.append_batch(before, batch, metric, scratch, {0, {count_work, &writer_work}}, execute) ==
+               status_t::success_k, "Parallel reverse planning failed");
+    expect(capture(graph.snapshot()) == capture(after), "Parallel reverse planning changed topology");
+    expect(writer_work + work[0] + work[1] == serial_work, "Parallel reverse planning changed work");
+    expect(capture(before) == original, "Parallel reverse planning changed the pinned graph");
+}
+
 void check_parallel_reader() {
     std::array<float, 48> coordinates {};
     float replacement = 500;
@@ -475,4 +642,5 @@ int main() {
     check_failures();
     check_cancellation();
     check_parallel_reader();
+    check_append_batch();
 }

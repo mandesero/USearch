@@ -546,6 +546,225 @@ struct transactional_ram_index {
         return write_(node, key, value, metric, context, options);
     }
 
+    /** An append borrowing a distinct caller-owned value and neighbor buffer. */
+    struct append_t {
+        key_t key;
+        value_t* value;
+        std::span<node_id_t const> neighbors;
+    };
+
+    /**
+     *  @brief Plan one append against a pinned snapshot and the preceding values in its batch.
+     *
+     *  Distinct positions can be planned concurrently with private metric and scratch.
+     *  Only the values of preceding items are read, and neither the graph nor values
+     *  are modified. Neighbors are returned in the caller-provided buffer.
+     */
+    template <typename metric_type_, typename scratch_allocator_type_>
+        requires metric<metric_type_, value_t, distance_t>
+    static expected<std::size_t> plan_append(snapshot_t const& base, value_t const& value,
+                                             std::span<append_t const> preceding,
+                                             std::span<node_id_t> neighbors, metric_type_& metric,
+                                             traversal_context_over<scratch_allocator_type_>& context,
+                                             operation_t options = {}) noexcept {
+        keep_diverse_t const selector {base.config_.connectivity};
+        std::size_t const breadth = max_of(options.expansion_factor, selector.connectivity);
+        if (neighbors.size() < selector.connectivity || preceding.size() >= base.config_.node_limit - base.size_)
+            return {0, status_t::overflow_k};
+        if (status_t const valid = check_breadth_(breadth, selector.connectivity); failed(valid))
+            return {0, valid};
+        if (status_t const found = base.search(value, breadth, metric, context, options); failed(found))
+            return {0, found};
+        if (status_t const reserved = walk_index_t::reserve_traversal(context, selector.connectivity, {breadth});
+            failed(reserved))
+            return {0, reserved};
+
+        controlled_metric<metric_type_> scoring {metric, options.cancellation};
+        // Give the selector candidates from this batch even when the snapshot is empty
+        // or the input contains a cluster absent from the snapshot.
+        for (append_t const& item : preceding)
+            if (!item.value) return {0, status_t::malformed_k};
+        for (std::size_t first = 0; first != preceding.size();) {
+            scoring.reset(value);
+            std::size_t next = first;
+            while (next != preceding.size() && next - first < context.staged_distances.capacity() &&
+                   scoring.push(*preceding[next].value) == metric_staging_t::staged_k)
+                ++next;
+            drain_round(scoring, next - first, context, unbounded_radius<distance_t>());
+            if (scoring.stopped()) return {0, scoring.status};
+            for (std::size_t i = first; i != next; ++i) {
+                [[maybe_unused]] bool const admitted = context.results.insert(
+                    {node_id_t(base.size_ + i), context.staged_distances[i - first]}, breadth);
+            }
+            first = next;
+        }
+        batch_values_t const values {base, base.size_, preceding};
+        selector(values, scoring, context);
+        if (scoring.stopped()) return {0, scoring.status};
+        std::size_t count = 0;
+        for (scored_node_t const& selected : context.selected_neighbors)
+            neighbors[count++] = selected.node_id;
+        return {count, status_t::success_k};
+    }
+
+    /**
+     *  @brief Publish an append batch on the writer.
+     *
+     *  Every item must carry the neighbors produced by @ref plan_append. A stale plan,
+     *  cancellation or allocation failure leaves the root and all input values unchanged.
+     *  The savepoint remains available to restore without allocating after publication.
+     *  An optional synchronous executor takes (group_count, plan_group) and returns a status.
+     *  Each group owns one target's output. Invoke plan_group(index, private_metric,
+     *  private_context, cancellation) for every index and join all work before returning.
+     *  A failed group can be retried after its first invocation returns.
+     */
+    template <typename metric_type_, typename scratch_allocator_type_, typename executor_type_ = std::nullptr_t>
+        requires metric<metric_type_, value_t, distance_t>
+    status_t append_batch(snapshot_t const& base, std::span<append_t const> batch, metric_type_& metric,
+                          traversal_context_over<scratch_allocator_type_>& context,
+                          operation_t options = {}, executor_type_ execute = nullptr) noexcept {
+        auto current = [&] {
+            return base.owner_id_ == published_graph_.owner_id_ && base.root_ == published_graph_.root_ &&
+                   base.size_ == published_graph_.size_;
+        };
+        if (!current()) return status_t::contended_k;
+        if (batch.size() > base.config_.node_limit - base.size_) return status_t::overflow_k;
+
+        controlled_metric<metric_type_> scoring {metric, options.cancellation};
+        if (scoring.stopped() || batch.empty()) return scoring.status;
+        keep_diverse_t const selector {base.config_.connectivity};
+        if (status_t const reserved = walk_index_t::reserve_traversal(context, selector.connectivity, {});
+            failed(reserved))
+            return reserved;
+
+        struct reverse_link_t {
+            node_id_t target;
+            node_id_t source;
+        };
+        struct reverse_less_t {
+            bool operator()(reverse_link_t a, reverse_link_t b) const noexcept {
+                return a.target < b.target || (a.target == b.target && a.source < b.source);
+            }
+        };
+        using reverse_alloc_t =
+            typename std::allocator_traits<scratch_allocator_type_>::template rebind_alloc<reverse_link_t>;
+        max_heap<reverse_link_t, reverse_less_t, reverse_alloc_t> reverse {reverse_alloc_t {context.allocator}};
+        if (batch.size() > (std::numeric_limits<std::size_t>::max)() /
+                               sizeof(reverse_link_t) / selector.connectivity)
+            return status_t::overflow_k;
+        if (status_t const reserved = reverse.reserve(batch.size() * selector.connectivity); failed(reserved))
+            return reserved;
+
+        snapshot_t staged {base};
+        batch_values_t const values {staged, base.size_, batch};
+        for (append_t const& item : batch) {
+            node_id_t const node = staged.size_;
+            if (!item.value || item.neighbors.size() > selector.connectivity) return status_t::malformed_k;
+            for (node_id_t neighbor : item.neighbors) {
+                if (neighbor >= node) return status_t::malformed_k;
+                reverse.insert_reserved({neighbor, node});
+            }
+            entry_t* entry = allocate_<entry_t>(staged.allocator_, item.key, staged.allocator_);
+            if (!entry) return status_t::bad_alloc_k;
+            status_t const stored = stage_row_(staged, node, *entry, item.neighbors);
+            release_entry_(entry, staged.allocator_);
+            if (failed(stored)) return stored;
+            ++staged.size_;
+            if (scoring.stopped()) return scoring.status;
+        }
+        reverse.sort_ascending();
+        reverse_link_t const* links = reverse.data();
+        auto end_of_group = [&](std::size_t start) {
+            std::size_t end = start + 1;
+            while (end != reverse.size() && links[end].target == links[start].target) ++end;
+            return end;
+        };
+        auto select = [&](std::size_t start, std::size_t end, auto& lane_metric, auto& lane_context) {
+            node_id_t const target = links[start].target;
+            auto const& row = staged.row_(target);
+            auto& candidates = lane_context.staged_ids;
+            candidates.clear();
+            if (status_t const reserved = candidates.reserve(row.neighbors.size() + (end - start)); failed(reserved))
+                return reserved;
+            for (node_id_t neighbor : row.neighbors) candidates.push_back_reserved(neighbor);
+            for (std::size_t j = start; j != end; ++j)
+                if (j == start || links[j - 1].source != links[j].source)
+                    candidates.push_back_reserved(links[j].source);
+            return select_back_links_(target, values, lane_metric, lane_context, selector);
+        };
+        if constexpr (std::same_as<executor_type_, std::nullptr_t>) {
+            for (std::size_t start = 0; start != reverse.size();) {
+                std::size_t const end = end_of_group(start);
+                node_id_t const target = links[start].target;
+                if (scoring.stopped()) return scoring.status;
+                if (status_t const chosen = select(start, end, scoring, context); failed(chosen)) return chosen;
+                if (status_t const stored = stage_row_(staged, target, *staged.row_(target).entry, context.staged_ids);
+                    failed(stored))
+                    return stored;
+                start = end;
+            }
+        }
+        else {
+            // Rows and payloads stay immutable until the join. Workers return only selected IDs;
+            // the writer owns row allocations, directory edits and root references.
+            struct group_t {
+                std::size_t start, end, offset, count;
+            };
+            growing_buffer<group_t, scratch_allocator_type_> groups {context.allocator};
+            growing_buffer<node_id_t, scratch_allocator_type_> selected {context.allocator};
+            std::size_t group_count = 0;
+            for (std::size_t i = 0; i != reverse.size(); ++i)
+                group_count += (i == 0 || links[i - 1].target != links[i].target);
+            if (group_count > (std::numeric_limits<std::size_t>::max)() / sizeof(group_t))
+                return status_t::overflow_k;
+            if (status_t const reserved = groups.reserve_exactly(group_count); failed(reserved)) return reserved;
+            std::size_t slots = 0;
+            for (std::size_t start = 0; start != reverse.size();) {
+                std::size_t const end = end_of_group(start);
+                std::size_t const count = min_of(selector.connectivity,
+                                                 staged.row_(links[start].target).neighbors.size() + (end - start));
+                if (count > (std::numeric_limits<std::size_t>::max)() / sizeof(node_id_t) - slots)
+                    return status_t::overflow_k;
+                groups.push_back_reserved({start, end, slots, 0});
+                slots += count;
+                start = end;
+            }
+            if (status_t const reserved = selected.resize(slots); failed(reserved)) return reserved;
+            auto plan_group = [&]<typename lane_metric_type_>(std::size_t i, lane_metric_type_& lane_metric,
+                                                              auto& lane_context, cancellation_t stop) noexcept {
+                group_t& group = groups[i];
+                controlled_metric<lane_metric_type_> local {lane_metric, stop};
+                if (status_t const reserved = lane_context.selected_neighbors.reserve(selector.connectivity);
+                    failed(reserved))
+                    return reserved;
+                if (status_t const chosen = select(group.start, group.end, local, lane_context); failed(chosen))
+                    return chosen;
+                group.count = lane_context.staged_ids.size();
+                std::copy_n(lane_context.staged_ids.data(), group.count, selected.data() + group.offset);
+                return status_t::success_k;
+            };
+            if (!groups.empty()) {
+                if (status_t const planned = execute(groups.size(), plan_group); failed(planned)) return planned;
+                if (!current()) return status_t::contended_k;
+            }
+            for (auto const& group : groups) {
+                // Charge the same per-target poll here to bound writer staging after the join.
+                if (scoring.stopped()) return scoring.status;
+                node_id_t const target = links[group.start].target;
+                std::span<node_id_t const> neighbors {selected.data() + group.offset, group.count};
+                if (status_t const stored = stage_row_(staged, target, *staged.row_(target).entry, neighbors);
+                    failed(stored))
+                    return stored;
+            }
+        }
+        if (scoring.stopped()) return scoring.status;
+
+        for (std::size_t i = 0; i != batch.size(); ++i)
+            staged.row_(node_id_t(base.size_ + i)).entry->value = std::move(*batch[i].value);
+        published_graph_ = std::move(staged);
+        return status_t::success_k;
+    }
+
   private:
     snapshot_t published_graph_;
 
@@ -558,6 +777,18 @@ struct transactional_ram_index {
 
         value_t const& published_value_of(node_id_t candidate) const noexcept {
             return candidate == node ? value : graph.published_value_of(candidate);
+        }
+    };
+
+    /** Borrow the values of planned rows until the staged root can publish. */
+    struct batch_values_t {
+        using distance_t = distance_type_;
+        snapshot_t const& graph;
+        node_id_t first;
+        std::span<append_t const> batch;
+
+        value_t const& published_value_of(node_id_t node) const noexcept {
+            return node < first ? graph.published_value_of(node) : *batch[node - first].value;
         }
     };
 
@@ -574,23 +805,40 @@ struct transactional_ram_index {
         return status;
     }
 
-    template <typename metric_type_, typename context_type_>
-    static status_t back_link_(snapshot_t& staged, node_id_t neighbor, pending_value_t const& pending,
+    template <typename metric_type_, typename context_type_, typename values_type_>
+    static status_t back_link_(snapshot_t& staged, node_id_t neighbor, node_id_t node,
+                               values_type_ const& pending,
                                controlled_metric<metric_type_>& scoring, context_type_& context,
                                keep_diverse_t selector) noexcept {
         if (scoring.stopped()) return scoring.status;
         row_t const& row = staged.row_(neighbor);
         for (node_id_t existing : row.neighbors)
-            if (existing == pending.node) return status_t::success_k;
+            if (existing == node) return status_t::success_k;
 
         auto& candidates = context.staged_ids;
         candidates.clear();
         for (node_id_t existing : row.neighbors) candidates.push_back_reserved(existing);
-        candidates.push_back_reserved(pending.node);
+        candidates.push_back_reserved(node);
+        if (scoring.stopped()) return scoring.status;
+        if (status_t const chosen = select_back_links_(neighbor, pending, scoring, context, selector); failed(chosen))
+            return chosen;
+        return stage_row_(staged, neighbor, *row.entry, candidates);
+    }
+
+    /** Prune all proposed links for one target without touching graph rows. */
+    template <typename metric_type_, typename context_type_, typename values_type_>
+    static status_t select_back_links_(node_id_t neighbor, values_type_ const& pending,
+                                       controlled_metric<metric_type_>& scoring, context_type_& context,
+                                       keep_diverse_t selector) noexcept {
+        auto& candidates = context.staged_ids;
         if (candidates.size() > selector.connectivity) {
+            if (status_t const reserved = context.results.reserve(candidates.size()); failed(reserved))
+                return reserved;
+            if (status_t const reserved = context.staged_distances.reserve(candidates.size() * 2); failed(reserved))
+                return reserved;
             context.results.clear();
             for (std::size_t first = 0; first != candidates.size();) {
-                scoring.reset(row.entry->value);
+                scoring.reset(pending.published_value_of(neighbor));
                 std::size_t next = first;
                 while (next != candidates.size() &&
                        scoring.push(pending.published_value_of(candidates[next])) == metric_staging_t::staged_k)
@@ -607,7 +855,7 @@ struct transactional_ram_index {
             for (scored_node_t const& selected : context.selected_neighbors)
                 candidates.push_back_reserved(selected.node_id);
         }
-        return stage_row_(staged, neighbor, *row.entry, candidates);
+        return status_t::success_k;
     }
 
     template <typename metric_type_, typename context_type_>
@@ -645,7 +893,7 @@ struct transactional_ram_index {
 
         pending_value_t const pending {staged, node, value};
         for (node_id_t neighbor : context.reverse_ids)
-            if (status_t const linked = back_link_(staged, neighbor, pending, scoring, context, selector);
+            if (status_t const linked = back_link_(staged, neighbor, node, pending, scoring, context, selector);
                 failed(linked))
                 return linked;
         if (scoring.stopped()) return scoring.status;
