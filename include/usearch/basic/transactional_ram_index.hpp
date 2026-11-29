@@ -8,6 +8,7 @@
 
 #include <cstddef> // std::size_t
 
+#include <algorithm>   // std::push_heap
 #include <array>       // std::array
 #include <concepts>    // std::same_as
 #include <exception>   // std::terminate
@@ -82,6 +83,9 @@ struct transactional_ram_index {
         std::size_t expansion_factor = 0;
 
         cancellation_t cancellation {};
+
+        /** Rank snapshot routing candidates in a bounded heap. Matches stay sorted. */
+        bool heap_routing = false;
     };
 
     /** Optional result admission. Rejected rows still route an approximate walk. */
@@ -101,6 +105,39 @@ struct transactional_ram_index {
 
     template <typename element_type_>
     using rebound_allocator = typename std::allocator_traits<allocator_t>::template rebind_alloc<element_type_>;
+
+    /** A walk only reads its furthest routing distance, while the frontier holds the IDs to
+     *  expand. Borrow the empty results buffer's reserved storage until the walk ends. */
+    struct routing_heap_t {
+        scored_node_t* elements;
+        std::size_t count = 0;
+
+        bool empty() const noexcept { return !count; }
+        std::size_t size() const noexcept { return count; }
+        scored_node_t const& top() const noexcept { return elements[0]; }
+
+        bool insert(scored_node_t candidate, std::size_t limit) noexcept {
+            typename scored_node_t::closer_t const less;
+            if (count != limit) {
+                std::construct_at(elements + count, candidate);
+                std::push_heap(elements, elements + ++count, less);
+                return true;
+            }
+            if (!less(candidate, top())) return false;
+
+            // Replace one furthest member and move the new value down to restore the heap.
+            std::size_t position = 0;
+            while (position < count / 2) {
+                std::size_t child = 2 * position + 1;
+                if (child + 1 < count && less(elements[child], elements[child + 1])) ++child;
+                if (!less(candidate, elements[child])) break;
+                elements[position] = elements[child];
+                position = child;
+            }
+            elements[position] = candidate;
+            return true;
+        }
+    };
 
     static constexpr unsigned directory_bits_k = 5;
     static constexpr unsigned directory_width_k = 1u << directory_bits_k;
@@ -411,9 +448,17 @@ struct transactional_ram_index {
             context.frontier.clear();
             context.visited.clear();
             result_filter filter {*this, predicate, context, breadth};
-            walk_index_t::template search_around_in_<synchronization_t::immutable_k>(
-                *this, query, scoring, typename walk_index_t::snapshot_admission_t {size_}, breadth,
-                config_.connectivity, context.admitted, context, filter);
+            typename walk_index_t::snapshot_admission_t const admission {size_};
+            if (options.heap_routing) {
+                routing_heap_t routing {context.results.data()};
+                walk_index_t::template search_around_ranked_in_<synchronization_t::immutable_k>(
+                    *this, query, scoring, admission, breadth, config_.connectivity, context.admitted, context, routing,
+                    filter);
+            }
+            else {
+                walk_index_t::template search_around_in_<synchronization_t::immutable_k>(
+                    *this, query, scoring, admission, breadth, config_.connectivity, context.admitted, context, filter);
+            }
             context.results.clear();
             if (scoring.stopped()) return scoring.status;
             if (context.telemetry.saturated_walks != before.saturated_walks) return status_t::bad_alloc_k;
