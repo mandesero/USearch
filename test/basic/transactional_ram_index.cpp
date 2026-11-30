@@ -7,10 +7,12 @@
 #include <cstddef> // std::size_t
 #include <cstdlib> // std::malloc, std::free
 
+#include <algorithm>   // std::equal
 #include <array>       // std::array
 #include <barrier>     // std::barrier
 #include <new>         // std::bad_alloc
 #include <optional>    // std::optional
+#include <functional>  // std::ref
 #include <stdexcept>   // std::runtime_error
 #include <thread>      // std::jthread
 #include <type_traits> // std::is_assignable_v
@@ -126,6 +128,59 @@ void fill(graph_t& graph, std::span<float> coordinates, metric_t& metric, graph_
         auto const [id, status] = graph.insert(100 + position, std::move(value), metric, context);
         expect(status == status_t::success_k && id == position && !value.coordinate, "Insertion failed");
     }
+}
+
+void check_heap_routing() {
+    memory_owner_t graph_owner, scratch_owner;
+    std::array<float, 128> coordinates {};
+    graph_t graph {allocator_t {graph_owner}, {8}};
+    graph_t::traversal_context_t build {42, allocator_t {scratch_owner}};
+    metric_t build_metric;
+    fill(graph, coordinates, build_metric, build);
+    auto const view = graph.snapshot();
+
+    struct recorded_predicate_t {
+        bool filter;
+        std::array<graph_t::node_id_t, 128> candidates {};
+        std::size_t size = 0;
+
+        bool operator()(graph_t::node_id_t id, graph_t::key_t key, borrowed_value_t const&) noexcept {
+            expect(size < candidates.size(), "The walk scored a slot more than once");
+            candidates[size++] = id;
+            return !filter || key % 3 != 0;
+        }
+    };
+
+    for (bool filter : {false, true})
+        for (std::size_t breadth : {1, 7, 19, 31, 71, 8192}) {
+            graph_t::traversal_context_t sorted {42, allocator_t {scratch_owner}};
+            graph_t::traversal_context_t heap {42, allocator_t {scratch_owner}};
+            metric_t sorted_metric, heap_metric;
+            recorded_predicate_t sorted_predicate {filter}, heap_predicate {filter};
+            std::size_t const wanted = breadth == 1 ? 1 : 7;
+            // The half-integer query creates tied scores at the output boundary.
+            expect(view.search(59.5f, wanted, sorted_metric, sorted, {breadth}, std::ref(sorted_predicate)) ==
+                           status_t::success_k &&
+                       view.search(59.5f, wanted, heap_metric, heap, {breadth, {}, true}, std::ref(heap_predicate)) ==
+                           status_t::success_k,
+                   "One of the routing implementations failed");
+            expect(sorted.results.capacity() < 8192 && heap.results.capacity() < 8192,
+                   "A wide query reserved more candidates than the snapshot can supply");
+            expect(sorted_predicate.size == heap_predicate.size &&
+                       std::equal(sorted_predicate.candidates.begin(),
+                                  sorted_predicate.candidates.begin() + sorted_predicate.size,
+                                  heap_predicate.candidates.begin()),
+                   "The routing heap changed the sequence of candidates scored");
+            expect(sorted_metric.evaluated == heap_metric.evaluated &&
+                       sorted.telemetry.visited_members == heap.telemetry.visited_members &&
+                       sorted.telemetry.restarts == heap.telemetry.restarts,
+                   "The routing heap changed the traversal work");
+            expect(std::equal(sorted.results.begin(), sorted.results.end(), heap.results.begin(), heap.results.end(),
+                              [](auto const& a, auto const& b) {
+                                  return a.node_id == b.node_id && a.distance == b.distance;
+                              }),
+                   "The routing heap changed the sorted matches");
+        }
 }
 
 void check_snapshot_and_restore() {
@@ -325,6 +380,10 @@ void check_cancellation() {
     expect(before.search(11.f, 4, metric, context, {8, budget}, predicate) == status_t::cancelled_k &&
                context.results.empty() && !metric.staged,
            "Approximate cancellation exposed partial results or left metrics staged");
+    polls = 0;
+    expect(before.search(11.f, 4, metric, context, {8, budget, true}, predicate) == status_t::cancelled_k &&
+               context.results.empty() && !metric.staged,
+           "Heap routing cancellation exposed partial results or left metrics staged");
     expect(
         before.search(11.f, 4, metric, context, {8}, predicate) == status_t::success_k && context.results.size() == 4,
         "The context could not retry a filtered search after cancellation");
@@ -403,6 +462,7 @@ int main() {
     check_snapshot_and_restore();
     check_savepoint_owner_lifetime();
     check_predicate_keeps_snapshot_immutable();
+    check_heap_routing();
     check_payload_constructor_failure();
     check_failures();
     check_cancellation();
