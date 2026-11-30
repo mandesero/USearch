@@ -84,6 +84,11 @@ struct transactional_ram_index {
         cancellation_t cancellation {};
     };
 
+    /** Optional result admission. Rejected rows still route an approximate walk. */
+    struct admit_all_t {
+        bool operator()(node_id_t, key_t const&, value_t const&) const noexcept { return true; }
+    };
+
     /** The row visible through a snapshot. Its views borrow from that snapshot. */
     struct node_view_t {
         key_t const* key = nullptr;
@@ -317,14 +322,18 @@ struct transactional_ram_index {
 
         void prefetch_node_(node_id_t) const noexcept {}
 
-        template <typename context_type_>
+        template <typename predicate_type_, typename context_type_>
         struct result_filter {
+            snapshot_t const& graph;
+            predicate_type_ const& predicate;
             context_type_& context;
             std::size_t limit;
 
             walk_demand_t absorb(std::span<node_id_t const> ids, std::span<distance_t const> distances) noexcept {
                 for (std::size_t position = 0; position != ids.size(); ++position) {
                     node_id_t const id = ids[position];
+                    entry_t const& entry = *graph.row_(id).entry;
+                    if (!predicate(id, entry.key, entry.value)) continue;
                     [[maybe_unused]] bool const kept = context.admitted.insert({id, distances[position]}, limit);
                 }
                 return walk_demand_t::continue_k;
@@ -371,11 +380,19 @@ struct transactional_ram_index {
         /** Borrow the payload for a selector's admitted node ID. */
         value_t const& published_value_of(node_id_t node) const noexcept { return row_(node).entry->value; }
 
-      private:
-        /** Locate candidate neighbors before appending a row. */
-        template <typename metric_type_, typename scratch_allocator_type_>
-        status_t search(value_t const& query, std::size_t wanted, metric_type_& metric,
-                        traversal_context_over<scratch_allocator_type_>& context, operation_t options) const noexcept {
+        /**
+         *  @brief Walk the snapshot. Results are in ascending distance in @c context.results.
+         *
+         *  The predicate receives the slot and const references to the key and payload. It controls
+         *  admission to the results. On cancellation or failure the result buffer is empty.
+         */
+        template <typename metric_type_, typename scratch_allocator_type_, typename query_type_ = value_t,
+                  typename predicate_type_ = admit_all_t>
+            requires metric<metric_type_, value_t, distance_t> && query<query_type_, metric_type_, value_t> &&
+                     std::is_invocable_v<predicate_type_ const&, node_id_t const&, key_t const&, value_t const&>
+        status_t search(query_type_ const& query, std::size_t wanted, metric_type_& metric,
+                        traversal_context_over<scratch_allocator_type_>& context, operation_t options = {},
+                        predicate_type_ const& predicate = {}) const noexcept {
             context.results.clear();
             context.admitted.clear();
             if (options.cancellation.requested()) return status_t::cancelled_k;
@@ -393,7 +410,7 @@ struct transactional_ram_index {
             traversal_stats_t const before = context.telemetry;
             context.frontier.clear();
             context.visited.clear();
-            result_filter filter {context, breadth};
+            result_filter filter {*this, predicate, context, breadth};
             walk_index_t::template search_around_in_<synchronization_t::immutable_k>(
                 *this, query, scoring, typename walk_index_t::snapshot_admission_t {size_}, breadth,
                 config_.connectivity, context.admitted, context, filter);

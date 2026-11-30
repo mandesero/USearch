@@ -8,9 +8,11 @@
 #include <cstdlib> // std::malloc, std::free
 
 #include <array>       // std::array
+#include <barrier>     // std::barrier
 #include <new>         // std::bad_alloc
 #include <optional>    // std::optional
 #include <stdexcept>   // std::runtime_error
+#include <thread>      // std::jthread
 #include <type_traits> // std::is_assignable_v
 #include <utility>     // std::exchange, std::move
 #include <vector>      // std::vector
@@ -175,6 +177,30 @@ void check_savepoint_owner_lifetime() {
            "A foreign savepoint changed the new graph's slot limit");
 }
 
+void check_predicate_keeps_snapshot_immutable() {
+    memory_owner_t graph_owner, scratch_owner;
+    std::array<float, 8> coordinates {};
+    float replacement = 100;
+    graph_t graph {allocator_t {graph_owner}, {4}};
+    graph_t::traversal_context_t scratch {42, allocator_t {scratch_owner}};
+    metric_t metric;
+    fill(graph, coordinates, metric, scratch);
+    auto const queried = graph.snapshot();
+    auto const retained = graph.snapshot();
+    auto const original = capture(retained);
+
+    auto const predicate = [&replacement](graph_t::node_id_t, auto& key, auto& payload) noexcept {
+        if constexpr (std::is_assignable_v<decltype(key), graph_t::key_t>) key = 999;
+        if constexpr (std::is_assignable_v<decltype((payload.coordinate)), float const*>)
+            payload.coordinate = &replacement;
+        return true;
+    };
+
+    expect(queried.search(0.f, 2, metric, scratch, {}, predicate) == status_t::success_k &&
+               scratch.results.size() == 2 && capture(retained) == original,
+           "Approximate search let its predicate change a retained snapshot");
+}
+
 struct allocating_value_t : borrowed_value_t {
     using allocator_type = allocator_t;
     using borrowed_value_t::borrowed_value_t;
@@ -265,6 +291,28 @@ void check_cancellation() {
     auto before = graph.snapshot();
     auto original = capture(before);
 
+    std::size_t polls = 0;
+    graph_t::cancellation_t budget {
+        [](void* context) noexcept {
+            auto& count = *static_cast<std::size_t*>(context);
+            return ++count >= 5 ? continuation_t::cancel_k : continuation_t::continue_k;
+        },
+        &polls,
+    };
+    auto const predicate = [](graph_t::node_id_t, graph_t::key_t key, borrowed_value_t const&) noexcept {
+        return key % 2 == 0;
+    };
+    expect(before.search(11.f, 4, metric, context, {8, budget}, predicate) == status_t::cancelled_k &&
+               context.results.empty() && !metric.staged,
+           "Approximate cancellation exposed partial results or left metrics staged");
+    expect(
+        before.search(11.f, 4, metric, context, {8}, predicate) == status_t::success_k && context.results.size() == 4,
+        "The context could not retry a filtered search after cancellation");
+    for (auto const& match : context.results) {
+        auto const [row, status] = before.at(match.node_id);
+        expect(status == status_t::success_k && *row.key % 2 == 0, "Rejected node reached the filtered results");
+    }
+
     struct late_stop_t {
         memory_owner_t const& memory;
         std::size_t threshold;
@@ -291,13 +339,52 @@ void check_cancellation() {
            "Scratch allocation failure changed the graph");
 }
 
+void check_parallel_reader() {
+    std::array<float, 48> coordinates {};
+    float replacement = 500;
+    memory_owner_t graph_owner, writer_scratch, reader_scratch;
+    {
+        std::optional<graph_t> owner {std::in_place, allocator_t {graph_owner}, graph_t::config_t {4}};
+        graph_t& graph = *owner;
+        graph_t::traversal_context_t context {42, allocator_t {writer_scratch}};
+        metric_t metric;
+        fill(graph, coordinates, metric, context);
+        auto const view = graph.snapshot();
+        std::barrier start {2};
+        std::jthread thread {[&] {
+            graph_t::traversal_context_t scratch {43, allocator_t {reader_scratch}};
+            metric_t search_metric;
+            start.arrive_and_wait();
+            for (unsigned attempt = 0; attempt != 50; ++attempt) {
+                auto const [row, status] = view.at(10);
+                expect(status == status_t::success_k && *row.key == 110 && row.value->coordinate == &coordinates[10],
+                       "Immutable reader observed a concurrent write");
+                expect(
+                    view.search(10.f, 4, search_metric, scratch) == status_t::success_k && scratch.results.size() == 4,
+                    "An immutable approximate walk could not traverse shared links");
+            }
+        }};
+        start.arrive_and_wait();
+        for (graph_t::key_t key = 800; key != 850; ++key) {
+            borrowed_value_t value {replacement};
+            expect(graph.insert(key, std::move(value), metric, context).status == status_t::success_k,
+                   "Writer could not append during a frozen read");
+        }
+        owner.reset();
+    }
+    expect(!graph_owner.bytes && !reader_scratch.bytes && !writer_scratch.bytes,
+           "Parallel reader or writer leaked storage");
+}
+
 } // namespace unum::usearch::test::basic
 
 int main() {
     using namespace unum::usearch::test::basic;
     check_snapshot_and_restore();
     check_savepoint_owner_lifetime();
+    check_predicate_keeps_snapshot_immutable();
     check_payload_constructor_failure();
     check_failures();
     check_cancellation();
+    check_parallel_reader();
 }

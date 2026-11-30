@@ -116,6 +116,8 @@ A violated certification answers `contended_k` instead of returning a silently w
 
 Take a `snapshot()` before an insert to keep a savepoint. A successful write publishes the payload and its links together. A cancelled or failed write leaves both the published graph and the input value intact. `restore(savepoint)` rewinds the index without allocating.
 
+Create, copy and release snapshots on the writer's thread. Each reader searches a borrowed const snapshot with a private metric and traversal context. Its predicate controls which rows can appear in results. Rejected rows still route the walk. Cancellation clears the result buffer. Keep the allocator and borrowed payloads alive for all retained snapshots.
+
 ## Serialization
 
 Payloads are arbitrary objects, so `save` and `load` take a codec that encodes each value into its own slice and back:
