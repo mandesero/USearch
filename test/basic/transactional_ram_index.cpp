@@ -147,7 +147,27 @@ void check_snapshot_and_restore() {
         expect(insert_status == status_t::overflow_k && missing == graph_t::missing_k && refused.coordinate,
                "Graph did not enforce its node limit");
 
-        expect(capture(copy) == original, "Copy did not retain the same topology");
+        for (graph_t::key_t key = 900; key != 907; ++key) {
+            borrowed_value_t value {replacement};
+            expect(graph.replace(31, key, std::move(value), metric, context) == status_t::success_k &&
+                       !value.coordinate && graph.size() == original.size(),
+                   "Slot replacement grew the graph or left the payload unconsumed");
+        }
+        auto latest = graph.snapshot();
+        auto const [updated, status] = latest.at(31);
+        expect(status == status_t::success_k && *updated.key == 906 && updated.value->coordinate == &replacement,
+               "Replacement did not publish the key and borrowed payload");
+        for (auto const& row : capture(latest))
+            for (std::size_t first = 0; first != row.neighbors.size(); ++first)
+                for (std::size_t second = first + 1; second != row.neighbors.size(); ++second)
+                    expect(row.neighbors[first] != row.neighbors[second], "Repeated replacement duplicated an edge");
+        expect(capture(before) == original && capture(copy) == original, "Writer changed an existing snapshot");
+        auto const calls = graph_owner.allocations;
+        expect(graph.restore(before) == status_t::success_k && graph_owner.allocations == calls,
+               "Restoring a savepoint allocated");
+        expect(capture(graph.snapshot()) == original && *updated.key == 906,
+               "Restoring a savepoint changed a retained later snapshot");
+
         graph_t other {allocator_t {graph_owner}, {4, 80}};
         expect(other.restore(before) == status_t::config_mismatch_k && other.size() == 0,
                "A savepoint rewound a different index");
@@ -326,7 +346,7 @@ void check_cancellation() {
     };
     borrowed_value_t new_value {replacement};
     auto const graph_bytes = graph_owner.bytes;
-    auto const gate = graph.insert(900, std::move(new_value), metric, context, {12, late_budget}).status;
+    auto const gate = graph.replace(2, 900, std::move(new_value), metric, context, {12, late_budget});
     expect(gate == status_t::cancelled_k && graph_owner.allocations >= late.threshold &&
                new_value.coordinate == &replacement && graph_owner.bytes == graph_bytes &&
                capture(graph.snapshot()) == original,
@@ -334,7 +354,7 @@ void check_cancellation() {
 
     graph_t::traversal_context_t refused_scratch {42, allocator_t {refused_owner}};
     refused_owner.refuse_at = 1;
-    expect(graph.insert(901, std::move(new_value), metric, refused_scratch).status == status_t::bad_alloc_k &&
+    expect(graph.replace(2, 901, std::move(new_value), metric, refused_scratch) == status_t::bad_alloc_k &&
                capture(graph.snapshot()) == original && new_value.coordinate == &replacement,
            "Scratch allocation failure changed the graph");
 }
@@ -358,7 +378,7 @@ void check_parallel_reader() {
             for (unsigned attempt = 0; attempt != 50; ++attempt) {
                 auto const [row, status] = view.at(10);
                 expect(status == status_t::success_k && *row.key == 110 && row.value->coordinate == &coordinates[10],
-                       "Immutable reader observed a concurrent write");
+                       "Immutable reader observed a concurrent replacement");
                 expect(
                     view.search(10.f, 4, search_metric, scratch) == status_t::success_k && scratch.results.size() == 4,
                     "An immutable approximate walk could not traverse shared links");
@@ -367,8 +387,8 @@ void check_parallel_reader() {
         start.arrive_and_wait();
         for (graph_t::key_t key = 800; key != 850; ++key) {
             borrowed_value_t value {replacement};
-            expect(graph.insert(key, std::move(value), metric, context).status == status_t::success_k,
-                   "Writer could not append during a frozen read");
+            expect(graph.replace(10, key, std::move(value), metric, context) == status_t::success_k,
+                   "Writer could not replace a slot during a frozen read");
         }
         owner.reset();
     }

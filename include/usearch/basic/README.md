@@ -118,6 +118,8 @@ Take a `snapshot()` before an insert to keep a savepoint. A successful write pub
 
 Create, copy and release snapshots on the writer's thread. Each reader searches a borrowed const snapshot with a private metric and traversal context. Its predicate controls which rows can appear in results. Rejected rows still route the walk. Cancellation clears the result buffer. Keep the allocator and borrowed payloads alive for all retained snapshots.
 
+Call `replace(slot, ...)` after the owner has reclaimed a slot. Replacement preserves the graph size. A snapshot taken before replacement keeps the old key, coordinates and links, including after a restore.
+
 ## Serialization
 
 Payloads are arbitrary objects, so `save` and `load` take a codec that encodes each value into its own slice and back:

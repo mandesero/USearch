@@ -453,6 +453,16 @@ struct transactional_ram_index {
         return {succeeded(status) ? node : missing_k, status};
     }
 
+    /** Reuse a published slot that the caller has reclaimed. Failure leaves its key, payload and
+     *  edges untouched. Older snapshots keep the previous slot contents. */
+    template <typename metric_type_, typename scratch_allocator_type_>
+        requires metric<metric_type_, value_t, distance_t>
+    status_t replace(node_id_t node, key_t key, value_t&& value, metric_type_& metric,
+                     traversal_context_over<scratch_allocator_type_>& context, operation_t options = {}) noexcept {
+        if (node >= size()) return status_t::malformed_k;
+        return write_(node, key, value, metric, context, options);
+    }
+
   private:
     snapshot_t published_graph_;
 
@@ -487,6 +497,8 @@ struct transactional_ram_index {
                                keep_diverse_t selector) noexcept {
         if (scoring.stopped()) return scoring.status;
         row_t const& row = staged.row_(neighbor);
+        for (node_id_t existing : row.neighbors)
+            if (existing == pending.node) return status_t::success_k;
 
         auto& candidates = context.staged_ids;
         candidates.clear();
@@ -524,7 +536,11 @@ struct transactional_ram_index {
         std::size_t const breadth = max_of(options.expansion_factor, selector.connectivity);
         if (status_t const valid = check_breadth_(breadth, selector.connectivity); failed(valid)) return valid;
 
-        if (status_t const found = published_graph_.search(value, breadth, metric, context, options);
+        // The replaced slot can route the walk but cannot select itself as a neighbor.
+        auto const admits = [node](node_id_t candidate, key_t const&, value_t const&) noexcept {
+            return candidate != node;
+        };
+        if (status_t const found = published_graph_.search(value, breadth, metric, context, options, admits);
             failed(found))
             return found;
         if (status_t const reserved = walk_index_t::reserve_traversal(context, selector.connectivity, {breadth});
@@ -551,7 +567,7 @@ struct transactional_ram_index {
                 return linked;
         if (scoring.stopped()) return scoring.status;
         entry->value = std::move(value);
-        ++staged.size_;
+        if (node == staged.size_) ++staged.size_;
         published_graph_ = std::move(staged);
         return status_t::success_k;
     }
