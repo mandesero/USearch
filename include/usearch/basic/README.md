@@ -110,6 +110,12 @@ The leading template parameter of `insert` and `search` is the caller's synchron
 A violated certification answers `contended_k` instead of returning a silently wrong result.
 `save`, `load`, `clear` and `health` never run concurrently with inserts, while `reserve` runs at any time.
 
+## Transactional RAM Index
+
+`basic::transactional_ram_index` appends rows using a caller-owned allocator. The allocator returns null on allocation failure. A stored payload can retain a borrowed vector.
+
+Take a `snapshot()` before an insert to keep a savepoint. A successful write publishes the payload and its links together. A cancelled or failed write leaves both the published graph and the input value intact. `restore(savepoint)` rewinds the index without allocating.
+
 ## Serialization
 
 Payloads are arbitrary objects, so `save` and `load` take a codec that encodes each value into its own slice and back:

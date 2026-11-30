@@ -16,6 +16,11 @@ usearch_setup_target(usearch_test_header_only_witness HOST)
 target_link_libraries(usearch_test_header_only_witness PRIVATE forkunion::header numkong::header)
 add_test(NAME usearch_test_header_only_witness COMMAND usearch_test_header_only_witness)
 
+add_executable(usearch_test_transactions basic/transactional_ram_index.cpp)
+usearch_setup_target(usearch_test_transactions HOST)
+target_link_libraries(usearch_test_transactions PRIVATE usearch::core)
+add_test(NAME usearch_test_transactions COMMAND usearch_test_transactions)
+
 # The dependency-free core: `basic/ram_index.hpp` and its `utilities/` suppliers compile with no sibling on the
 # include path, so a stray include fails here instead of hiding behind the suites' links.
 add_library(usearch_test_header_core OBJECT header_core.cpp)
